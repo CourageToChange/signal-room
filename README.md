@@ -1,34 +1,33 @@
 # Signal Room
 
-I built this to watch my own homelab without being able to break it. It is a read-only,
-dependency-aware operations console that pulls privilege-separated Proxmox telemetry, exact
-backup-job state, constrained HTTPS checks and TLS expiry into one service map.
+A dashboard that watches my home server and cannot touch it. When several services fail because
+one thing underneath them failed, it shows me one incident instead of a pile of alerts.
 
-Correlation is the reason it exists. When several services fail because one thing underneath
-them failed, I get a single incident with an immutable evidence timeline instead of an alert
-storm.
+**[Try the incident drill](https://signal-demo.noorfamily.uk/)** (80 seconds, made-up data) ·
+[User guide](USER-GUIDE.md) · [Case study](https://noor.noorfamily.uk)
 
-It cannot touch anything it watches. Signal Room never receives a shell, an SSH agent, a Docker
-socket, a service-control API, or any way to remediate automatically. That was the constraint
-from the start, because a monitoring tool with write access to the thing it monitors is a worse
-problem than the one it solves.
+![The Signal Room drill: a service map with four services down and one open incident](docs/screenshots/pressure-drop-desktop-incident.png)
 
-I only call a version supported once that exact immutable artifact has been through the restore,
-rollback, resource, Access, Tunnel, firewall and uninterrupted 24-hour soak gates recorded in the
-private release runbook. A release-candidate tag on its own does not mean it is running anywhere.
+## What it does
 
-The repository also builds **Pressure Drop**, a public incident drill. Everything in it is
-fictional, and the build is static, analytics-free, cookie-free, storage-free and
-network-isolated.
+- Reads the state of my Proxmox server, its backup jobs, its websites and their TLS certificates.
+- Puts them on one map that shows what depends on what.
+- Groups related failures into one incident, with a timeline that can't be edited afterwards.
 
-For the private console, incident workflow, maintenance windows, diagnostics and the drill, see
-the [User guide](USER-GUIDE.md).
+## Why it can't fix anything
 
-Read the full case study at [noor.noorfamily.uk](https://noor.noorfamily.uk).
+Signal Room never gets a shell, an SSH agent, a Docker socket or any way to start or stop a
+service.
 
-![Signal Room Pressure Drop incident drill](docs/screenshots/pressure-drop-desktop-incident.png)
+That was the constraint from the start. A monitoring tool with write access to the thing it
+monitors is a worse problem than the one it solves.
 
-## Architecture
+## The public drill
+
+The demo is called **Pressure Drop**. It gives you a fictional outage and asks you to find the
+cause. It is a static page with no cookies, analytics, storage or network calls.
+
+## How it fits together
 
 ```text
 Proxmox / HTTPS / TLS ── collector ── ingest.sock ─┐
@@ -38,13 +37,18 @@ Cloudflare Access ── web ─────────── query.sock ──
                          signed HTTPS webhook ← notifier
 ```
 
-Only `signal-room-core` opens SQLite. The collector, web server, notifier, and backup
-timer use method-scoped Unix-socket RPC. Each role receives only its own secrets. See
-[ARCHITECTURE.md](ARCHITECTURE.md) and [docs/THREAT-MODEL.md](docs/THREAT-MODEL.md).
+The back end is Python (FastAPI) and the front end is React. It is split into small services, and
+each one gets only its own secrets. Only `signal-room-core` opens the database.
 
-## Local development
+[ARCHITECTURE.md](ARCHITECTURE.md) and the [threat model](docs/THREAT-MODEL.md) have the detail.
 
-Requirements are Python 3.13 or 3.14, Node.js 22.13 or newer, and npm 10 or newer.
+## Run it yourself
+
+You need Python 3.13 or 3.14, Node.js 22.13 or newer, and npm 10 or newer. The commands are for
+Windows PowerShell, and the example setup uses fictional data.
+
+<details>
+<summary>Run the private console locally</summary>
 
 ```powershell
 python -m venv .venv
@@ -72,7 +76,10 @@ $env:SIGNAL_ROOM_RUNTIME_ROLE='web'
 For frontend hot reload, run `npm ci` and `npm run dev` in `frontend`, then open
 `http://127.0.0.1:5173`.
 
-Generate and preview the isolated public drill:
+</details>
+
+<details>
+<summary>Build the public drill</summary>
 
 ```powershell
 $env:SIGNAL_ROOM_RUNTIME_ROLE='maintenance'
@@ -82,7 +89,10 @@ npm run build:demo
 npm run preview:demo
 ```
 
-## Verification
+</details>
+
+<details>
+<summary>Run the checks</summary>
 
 ```powershell
 .\.venv\Scripts\python.exe -m ruff check .
@@ -98,19 +108,28 @@ npm audit --audit-level=high
 npm run test:e2e
 ```
 
-`python scripts/build-release.py` creates separate allowlisted private and public bundles,
-a universal application wheel, a Python 3.13 Linux wheelhouse, CycloneDX SBOMs, and
-SHA-256 manifests. Server installation is offline and transactional; it never copies an
-arbitrary repository tree.
+</details>
 
-## Deployment boundary
+<details>
+<summary>Releases and deployment</summary>
 
-The private target is a clean unprivileged container of its own, and a separate backup container
-and its archives stay untouched. The public demo is deployed only from the public static bundle. No script in
-this repository creates or changes a Proxmox guest, token, firewall, backup job, DNS
-record, Cloudflare Tunnel, Access application, or Pages project automatically. Follow
-the private deployment runbook, which is deliberately not published: it maps real
-infrastructure, so it stays out of this repository.
+I only call a version supported once that exact build has passed the checks in my private release
+runbook: restore, rollback, resource use, Access, Tunnel, firewall and an uninterrupted 24-hour
+soak. A release-candidate tag on its own does not mean it is running anywhere.
+
+`python scripts/build-release.py` creates separate allowlisted private and public bundles, a
+universal application wheel, a Python 3.13 Linux wheelhouse, CycloneDX SBOMs and SHA-256
+manifests. Server installation is offline and transactional, and it never copies an arbitrary
+repository tree.
+
+The private console goes in a clean unprivileged container of its own. A separate backup container
+and its archives stay untouched. The public demo is deployed only from the public static bundle.
+
+No script here creates or changes a Proxmox guest, token, firewall, backup job, DNS record,
+Cloudflare Tunnel, Access application or Pages project automatically. The deployment runbook is
+not published, because it maps real infrastructure.
+
+</details>
 
 ## Licence
 
