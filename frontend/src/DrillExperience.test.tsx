@@ -69,6 +69,20 @@ describe('Pressure Drop drill', () => {
     vi.useRealTimers()
   })
 
+  it('starts the drill over when Replay is pressed at the end', () => {
+    vi.useFakeTimers()
+    render(<DrillExperience scenario={scenario} />)
+    fireEvent.click(screen.getByRole('button', { name: /Start incident drill/i }))
+    fireEvent.change(screen.getByLabelText('Speed'), { target: { value: '8' } })
+    act(() => { vi.advanceTimersByTime(60_000) })
+    fireEvent.click(screen.getByRole('button', { name: 'Close assessment' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Replay' }))
+    act(() => { vi.advanceTimersByTime(250) })
+    expect(screen.getByText('T+02s')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Pause' })).toBeInTheDocument()
+    vi.useRealTimers()
+  })
+
   it('derives safe brief defaults without mapped assets or an incident', () => {
     const frame = scenario.frames[0]
     render(<DrillExperience scenario={{ ...scenario, frames: [{ ...frame, snapshot: { ...frame.snapshot, assets: [], incidents: [] } }], duration_seconds: 20 }} />)

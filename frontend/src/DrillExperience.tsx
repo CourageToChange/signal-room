@@ -113,7 +113,7 @@ export function DrillExperience({ scenario, embedded = false, onExit }: { scenar
 
   const controls = (
     <div className="drill-controls" aria-label="Simulation controls">
-      <button type="button" onClick={() => setPlaying((value) => !value)}>{playing ? 'Pause' : elapsed >= scenario.duration_seconds ? 'Replay' : 'Play'}</button>
+      <button type="button" onClick={() => { if (elapsed >= scenario.duration_seconds) restart(); else setPlaying((value) => !value) }}>{playing ? 'Pause' : elapsed >= scenario.duration_seconds ? 'Replay' : 'Play'}</button>
       <label>Speed<select value={speed} onChange={(event) => setSpeed(Number(event.target.value))}><option value={1}>1×</option><option value={4}>4×</option><option value={8}>8×</option></select></label>
       <button type="button" onClick={() => setElapsed(incidentMoment)}>Skip to incident</button>
       <span className="drill-clock">T+{Math.floor(elapsed).toString().padStart(2, '0')}s</span>

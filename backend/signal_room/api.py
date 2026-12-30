@@ -13,7 +13,6 @@ from uuid import uuid4
 from fastapi import FastAPI, Header, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
-from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .auth import AccessTokenVerifier, AuthenticationError, Identity, MutationLimiter
@@ -532,8 +531,10 @@ def create_app(
                     headers={"Retry-After": "15"},
                 )
             connection_count += 1
+        # A page opening now loads its own snapshot, so it starts at the present. Starting
+        # from zero replayed the oldest retained events and refetched the page for each one.
         try:
-            cursor = max(0, int(request.headers.get("Last-Event-ID", "0")))
+            cursor = max(0, int(request.headers.get("Last-Event-ID", broadcaster.cursor)))
         except ValueError:
             cursor = 0
         queue = broadcaster.subscribe()
@@ -586,15 +587,14 @@ def create_app(
         source_static,
     )
     if static_dir.is_dir():
-        assets_dir = static_dir / "assets"
-        if assets_dir.is_dir():
-            app.mount("/assets", StaticFiles(directory=assets_dir), name="assets")
-
         @app.get("/{path:path}", include_in_schema=False)
         async def spa(path: str) -> FileResponse:
             candidate = (static_dir / path).resolve()
             if path and candidate.is_file() and static_dir.resolve() in candidate.parents:
                 return FileResponse(candidate)
+            # /assets/ holds both the built files and the console's own asset pages.
+            if path.startswith("assets/") and "." in path:
+                raise StarletteHTTPException(404)
             return FileResponse(static_dir / "index.html")
 
     return app

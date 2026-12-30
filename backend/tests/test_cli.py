@@ -48,11 +48,17 @@ async def test_async_role_helpers_use_scoped_clients_and_modes(
     collector = Runnable()
     notifier = Runnable()
     clients: list[Path] = []
+    timeouts: list[float | None] = []
     installed: list[Any] = []
 
     class FakeClient:
-        def __init__(self, path: Path) -> None:
+        # `timeout_seconds` has always been part of the real CoreClient signature; this double
+        # simply never modelled it, so passing it was a TypeError here while being correct in
+        # production. Recorded rather than ignored, so the assertion below can prove the backup
+        # call gets its own generous bound instead of the 10-second default.
+        def __init__(self, path: Path, timeout_seconds: float | None = None) -> None:
             clients.append(path)
+            timeouts.append(timeout_seconds)
 
         async def call(self, method: str, params: dict[str, Any]) -> dict[str, str]:
             assert method == "backup"
@@ -80,6 +86,11 @@ async def test_async_role_helpers_use_scoped_clients_and_modes(
         settings.notifier_socket,
         settings.maintenance_socket,
     ]
+    # The backup is the one RPC that is legitimately slow: core copies the database and SHA256s it.
+    # On the live container that took ~11.7s against the 10s default, so the unit failed every night for at least
+    # five days while writing a perfectly good, checksum-verified backup. The readiness
+    # sensitive roles keep the default deliberately.
+    assert timeouts == [None, None, None, None, settings.backup_timeout_seconds]
     assert "/backup/verified.sqlite3" in capsys.readouterr().out
 
     exported: dict[str, Any] = {}

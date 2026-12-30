@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import os
 import sqlite3
+import time
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -583,3 +585,88 @@ async def test_outbox_retention_cannot_block_incident_cleanup(database: Database
         )
     ).fetchall()
     assert [row[0] for row in pending] == [None]
+
+
+async def test_readiness_reuses_a_recent_quick_check_instead_of_rescanning(
+    database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A full quick_check reads every page; at production size that took 5 to 6.5 seconds per
+    # call, longer than the installer's readiness probe, and failed a deploy on 2026-10-01.
+    statements: list[str] = []
+    original_execute = database.conn.execute
+
+    def counting_execute(sql: str, *args: object, **kwargs: object) -> object:
+        statements.append(sql)
+        return original_execute(sql, *args, **kwargs)
+
+    monkeypatch.setattr(database.conn, "execute", counting_execute)
+    assert await database.readiness() == (True, "ready")
+    assert await database.readiness() == (True, "ready")
+    assert await database.readiness() == (True, "ready")
+    assert statements.count("PRAGMA quick_check") == 1
+
+    # Once the remembered result is older than the limit, the next probe scans again.
+    assert database._quick_check is not None
+    database._quick_check = (database._quick_check[0] - 601, database._quick_check[1])
+    assert await database.readiness() == (True, "ready")
+    assert statements.count("PRAGMA quick_check") == 2
+
+
+async def test_readiness_reports_a_remembered_failed_quick_check(database: Database) -> None:
+    database._quick_check = (time.monotonic(), False)
+    assert await database.readiness() == (False, "database quick_check failed")
+
+
+async def test_hourly_cleanup_keeps_every_sample_of_the_boundary_hour(database: Database) -> None:
+    hour = NOW - timedelta(days=7)
+    for minute, health in ((5, HealthState.DOWN), (25, HealthState.HEALTHY)):
+        await database.record_observation(
+            sample("atlas-node", health, at=hour + timedelta(minutes=minute))
+        )
+    # The core cleans up once an hour, and that never lands exactly on the hour.
+    await database.cleanup(7, 365, NOW + timedelta(minutes=10))
+    await database.cleanup(7, 365, NOW + timedelta(minutes=70))
+    rollups = await database.list_hourly_rollups("atlas-node", hour - timedelta(days=1))
+    assert [(row["sample_count"], row["healthy_count"]) for row in rollups] == [(2, 1)]
+    assert await database.list_samples("atlas-node", hour) == []
+
+
+async def test_backup_does_not_wait_on_or_include_an_open_transaction(
+    database: Database, tmp_path
+) -> None:
+    async with database._transaction() as connection:
+        await connection.execute("INSERT INTO runtime_state(key, value) VALUES ('open', 'yes')")
+        backup = await asyncio.wait_for(database.backup_to(tmp_path / "daily"), timeout=10)
+    copy = sqlite3.connect(backup)
+    try:
+        assert copy.execute("SELECT 1 FROM runtime_state WHERE key='open'").fetchone() is None
+        assert copy.execute("SELECT COUNT(*) FROM assets").fetchone()[0] > 0
+    finally:
+        copy.close()
+
+
+async def test_retiring_the_failed_asset_resolves_its_incident(
+    database: Database, topology: TopologyConfig
+) -> None:
+    await open_incident(database, "retired", root="vault-storage")
+    remaining = [asset for asset in topology.assets if asset.id != "vault-storage"]
+    await database.sync_assets(remaining, "without-vault", NOW + timedelta(hours=1))
+    incident = await database.get_incident("retired")
+    assert incident and incident.state == IncidentState.RESOLVED
+    assert incident.events[-1].kind == "resolved"
+
+
+async def test_a_retired_asset_cannot_hold_a_shared_incident_open(
+    database: Database, topology: TopologyConfig
+) -> None:
+    await database.record_observation(sample("vault-storage", HealthState.DOWN))
+    await open_incident(database, "shared")
+    await database.attach_asset("shared", "vault-storage", "joined", NOW)
+    remaining = [asset for asset in topology.assets if asset.id != "vault-storage"]
+    await database.sync_assets(remaining, "without-vault", NOW)
+    assert (await database.get_incident("shared")).state == IncidentState.OPEN  # type: ignore[union-attr]
+    for second in (1, 2):
+        await database.record_observation(
+            sample("atlas-node", HealthState.HEALTHY, at=NOW + timedelta(seconds=second))
+        )
+    assert await database.incident_assets_healthy("shared", 2)

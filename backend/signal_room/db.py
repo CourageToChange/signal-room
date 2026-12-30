@@ -5,6 +5,7 @@ import base64
 import hashlib
 import json
 import sqlite3
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
@@ -95,6 +96,13 @@ def _decode_cursor(cursor: str) -> tuple[str, str]:
         raise ValueError("invalid cursor") from error
 
 
+# A full `PRAGMA quick_check` reads every page. At 375 MB under the core's 200 MB memory cap
+# the file cannot stay cached, so each check re-reads it from disk: 5 to 6.5 seconds, measured
+# on the live container 2026-10-01, which is longer than the installer's 5-second readiness probe. Readiness
+# therefore reuses a recent result. Startup and migrations still run their own full checks.
+QUICK_CHECK_MAX_AGE_SECONDS = 600
+
+
 class Database:
     """The core process's sole SQLite owner.
 
@@ -106,6 +114,8 @@ class Database:
         self.path = path
         self.connection: aiosqlite.Connection | None = None
         self._write_lock = asyncio.Lock()
+        self._quick_check: tuple[float, bool] | None = None
+        self._quick_check_lock = asyncio.Lock()
 
     @property
     def conn(self) -> aiosqlite.Connection:
@@ -290,6 +300,27 @@ class Database:
                             check.model_dump_json(exclude_none=True),
                         ),
                     )
+            # A retired asset is never observed again, so an incident that holds nothing
+            # else could neither recover nor be closed.
+            orphaned = await (
+                await connection.execute(
+                    """
+                    SELECT i.id FROM incidents i
+                    WHERE i.state IN ('open', 'recovering') AND NOT EXISTS (
+                      SELECT 1 FROM incident_assets ia JOIN assets a ON a.id=ia.asset_id
+                      WHERE ia.incident_id=i.id AND a.retired_at IS NULL
+                    )
+                    """
+                )
+            ).fetchall()
+            for row in orphaned:
+                await self._set_incident_state_unlocked(
+                    connection,
+                    row["id"],
+                    IncidentState.RESOLVED,
+                    at=changed_at,
+                    message="Every affected asset was retired from the configuration",
+                )
             await connection.execute(
                 """
                 INSERT INTO runtime_state(key, value) VALUES ('configuration_revision', ?)
@@ -602,7 +633,7 @@ class Database:
                 previous_asset = await (
                     await connection.execute(
                         """
-                        SELECT consecutive_failures, consecutive_successes, unhealthy_since_at
+                        SELECT consecutive_successes, unhealthy_since_at
                         FROM asset_state WHERE asset_id=?
                         """,
                         (asset_id,),
@@ -611,7 +642,9 @@ class Database:
                 if previous_asset is None:
                     raise KeyError(asset_id)
                 unhealthy = worst["health"] != HealthState.HEALTHY
-                failures = int(previous_asset["consecutive_failures"] or 0) + 1 if unhealthy else 0
+                # Counted per check: a passing certificate check says nothing about whether
+                # a failing web check has failed again.
+                failures = max(int(row["consecutive_failures"]) for row in check_rows)
                 successes = (
                     int(previous_asset["consecutive_successes"] or 0) + 1 if not unhealthy else 0
                 )
@@ -978,44 +1011,57 @@ class Database:
         message: str,
     ) -> bool:
         async with self._transaction() as connection:
-            row = await (
-                await connection.execute(
-                    "SELECT state, root_asset_id FROM incidents WHERE id=?", (incident_id,)
-                )
-            ).fetchone()
-            if row is None:
-                return False
-            current = IncidentState(row["state"])
-            if current in {IncidentState.RESOLVED, IncidentState.CLOSED}:
-                return False
-            allowed = {
-                IncidentState.OPEN: {IncidentState.RECOVERING, IncidentState.RESOLVED},
-                IncidentState.RECOVERING: {IncidentState.OPEN, IncidentState.RESOLVED},
-            }
-            if state not in allowed[current]:
-                return False
-            recovered_at = _iso(at) if state == IncidentState.RESOLVED else None
+            return await self._set_incident_state_unlocked(
+                connection, incident_id, state, at=at, message=message
+            )
+
+    async def _set_incident_state_unlocked(
+        self,
+        connection: aiosqlite.Connection,
+        incident_id: str,
+        state: IncidentState,
+        *,
+        at: datetime,
+        message: str,
+    ) -> bool:
+        row = await (
             await connection.execute(
-                """
-                UPDATE incidents SET state=?, recovered_at=COALESCE(?, recovered_at),
-                  version=version+1 WHERE id=?
-                """,
-                (state, recovered_at, incident_id),
+                "SELECT state, root_asset_id FROM incidents WHERE id=?", (incident_id,)
             )
-            await self._append_incident_event_unlocked(
-                connection,
-                incident_id,
-                str(state),
-                message,
-                created_at=at,
-                notify=(
-                    state == IncidentState.RESOLVED
-                    and not await self._is_maintenance_active_unlocked(
-                        connection, row["root_asset_id"], at
-                    )
-                    and await self._notifications_may_queue_unlocked(connection)
-                ),
-            )
+        ).fetchone()
+        if row is None:
+            return False
+        current = IncidentState(row["state"])
+        if current in {IncidentState.RESOLVED, IncidentState.CLOSED}:
+            return False
+        allowed = {
+            IncidentState.OPEN: {IncidentState.RECOVERING, IncidentState.RESOLVED},
+            IncidentState.RECOVERING: {IncidentState.OPEN, IncidentState.RESOLVED},
+        }
+        if state not in allowed[current]:
+            return False
+        recovered_at = _iso(at) if state == IncidentState.RESOLVED else None
+        await connection.execute(
+            """
+            UPDATE incidents SET state=?, recovered_at=COALESCE(?, recovered_at),
+              version=version+1 WHERE id=?
+            """,
+            (state, recovered_at, incident_id),
+        )
+        await self._append_incident_event_unlocked(
+            connection,
+            incident_id,
+            str(state),
+            message,
+            created_at=at,
+            notify=(
+                state == IncidentState.RESOLVED
+                and not await self._is_maintenance_active_unlocked(
+                    connection, row["root_asset_id"], at
+                )
+                and await self._notifications_may_queue_unlocked(connection)
+            ),
+        )
         return True
 
     async def active_incidents_containing(self, asset_id: str) -> list[IncidentView]:
@@ -1039,8 +1085,10 @@ class Database:
             await self.conn.execute(
                 """
                 SELECT COUNT(*) AS unhealthy
-                FROM incident_assets ia JOIN asset_state s ON s.asset_id=ia.asset_id
-                WHERE ia.incident_id=?
+                FROM incident_assets ia
+                JOIN asset_state s ON s.asset_id=ia.asset_id
+                JOIN assets a ON a.id=ia.asset_id
+                WHERE ia.incident_id=? AND a.retired_at IS NULL
                   AND (s.health != 'healthy' OR s.consecutive_successes < ?)
                 """,
                 (incident_id, required_successes),
@@ -1974,7 +2022,11 @@ class Database:
         now: datetime,
         rollup_days: int = 180,
     ) -> None:
-        sample_cutoff = now - timedelta(days=sample_days)
+        # Whole hours only. Cleanup runs hourly at an arbitrary minute, and a cutoff inside
+        # an hour would let the next run replace that hour's rollup with its second half.
+        sample_cutoff = (now - timedelta(days=sample_days)).replace(
+            minute=0, second=0, microsecond=0
+        )
         rollup_cutoff = now - timedelta(days=rollup_days)
         incident_cutoff = now - timedelta(days=incident_days)
         async with self._transaction() as connection:
@@ -2046,7 +2098,11 @@ class Database:
         else:
             directory = destination
             target = directory / f"signal-room-{datetime.now(UTC).date().isoformat()}.sqlite3"
-        result = await verified_backup(self.conn, target, full_check=True)
+        # Copy over a connection of its own. SQLite refuses to back up a connection that is
+        # inside a write transaction and Python retries that forever on the connection's only
+        # thread, so the transaction could never commit and the whole core stopped answering.
+        async with aiosqlite.connect(self.path) as source:
+            result = await verified_backup(source, target, full_check=True)
         backups = sorted(
             directory.glob("signal-room-*.sqlite3"),
             key=lambda item: item.stat().st_mtime,
@@ -2057,13 +2113,23 @@ class Database:
             expired.with_suffix(expired.suffix + ".sha256").unlink(missing_ok=True)
         return result
 
+    async def _quick_check_ok(self) -> bool:
+        async with self._quick_check_lock:
+            cached = self._quick_check
+            if cached is not None and time.monotonic() - cached[0] < QUICK_CHECK_MAX_AGE_SECONDS:
+                return cached[1]
+            row = await (await self.conn.execute("PRAGMA quick_check")).fetchone()
+            ok = row is not None and row[0] == "ok"
+            self._quick_check = (time.monotonic(), ok)
+            return ok
+
     async def readiness(self) -> tuple[bool, str]:
         try:
-            row = await (await self.conn.execute("PRAGMA quick_check")).fetchone()
+            quick_check_ok = await self._quick_check_ok()
             version = await (
                 await self.conn.execute("SELECT COALESCE(MAX(version), 0) FROM schema_migrations")
             ).fetchone()
-            if not row or row[0] != "ok":
+            if not quick_check_ok:
                 return False, "database quick_check failed"
             if not version or int(version[0]) != CURRENT_SCHEMA_VERSION:
                 return False, "database schema is not current"

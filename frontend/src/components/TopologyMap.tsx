@@ -1,6 +1,7 @@
+import { useEffect, useRef } from 'react'
 import type { CSSProperties } from 'react'
 import { Handle, Position, ReactFlow } from '@xyflow/react'
-import type { Edge, Node, NodeProps } from '@xyflow/react'
+import type { Edge, Node, NodeProps, ReactFlowInstance } from '@xyflow/react'
 import '@xyflow/react/dist/style.css'
 import type { Asset, AssetState } from '../types'
 import { StatusMark } from './StatusMark'
@@ -71,6 +72,18 @@ export function TopologyMap({
   query?: string
   onSelect: (assetId: string) => void
 }) {
+  const container = useRef<HTMLDivElement>(null)
+  const flow = useRef<ReactFlowInstance<TopologyNode, Edge> | null>(null)
+  // fitView only runs once, so a map that got narrower (the assessment opening beside
+  // it, a resized window) kept its old zoom and cut off the assets on the right.
+  useEffect(() => {
+    if (!container.current || typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(() => {
+      requestAnimationFrame(() => void flow.current?.fitView())
+    })
+    observer.observe(container.current)
+    return () => observer.disconnect()
+  }, [])
   const stateById = new Map(states.map((state) => [state.asset_id, state]))
   const { positions, depths } = layoutTopology(assets)
   const normalizedQuery = query.trim().toLowerCase()
@@ -121,12 +134,13 @@ export function TopologyMap({
         <span className="panel__meta">{assets.length} · read-only</span>
       </div>
       <div className="topology__viewport">
-        <div className="topology__flow" role="group" aria-label="Infrastructure dependency map">
+        <div ref={container} className="topology__flow" role="group" aria-label="Infrastructure dependency map">
           <ReactFlow
             nodes={nodes}
             edges={edges}
             nodeTypes={nodeTypes}
             fitView
+            onInit={(instance) => { flow.current = instance }}
             nodesDraggable={false}
             nodesConnectable={false}
             edgesReconnectable={false}

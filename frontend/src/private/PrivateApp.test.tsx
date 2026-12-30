@@ -207,6 +207,47 @@ describe('PrivateApp routes', () => {
     )
   })
 
+  it('shows the text of every responder note', async () => {
+    mockApi()
+    vi.mocked(apiSource.incident).mockResolvedValue({
+      ...incident,
+      notes: [{ id: 1, incident_id: 'incident-1', created_at: '2026-07-15T18:01:00Z', author: 'owner@example.invalid', body: 'Memory balloon was misconfigured' }],
+    })
+    renderRoute('/incidents/incident-1')
+    expect(await screen.findByText('Memory balloon was misconfigured')).toBeInTheDocument()
+  })
+
+  it('refreshes an open incident and an open asset when the stream reports a change', async () => {
+    const stream = mockApi()
+    const view = renderRoute('/incidents/incident-1')
+    expect(await screen.findByText(/critical · open/)).toBeInTheDocument()
+    expect(await screen.findByText('Failure threshold confirmed')).toBeInTheDocument()
+    vi.mocked(apiSource.incident).mockResolvedValue({ ...incident, state: 'recovering', version: 2 })
+    act(() => stream.emitTopic('incident'))
+    expect(await screen.findByText(/critical · recovering/)).toBeInTheDocument()
+    expect(apiSource.timeline).toHaveBeenCalledTimes(2)
+    view.unmount()
+
+    renderRoute('/assets/guest')
+    expect(await screen.findByText('Guest unavailable')).toBeInTheDocument()
+    vi.mocked(apiSource.asset).mockResolvedValue({
+      ...assetDetail,
+      state: { ...assetDetail.state, health: 'healthy', message: 'Guest running' },
+    })
+    act(() => stream.emitTopic('provider'))
+    expect(await screen.findByText('Guest running')).toBeInTheDocument()
+  })
+
+  it('loads every page of a long incident timeline', async () => {
+    mockApi()
+    vi.mocked(apiSource.timeline).mockImplementation((_, cursor) => Promise.resolve(cursor === 0
+      ? { items: [event], next_cursor: '1' }
+      : { items: [{ ...event, id: 2, event_uuid: 'event-2', kind: 'resolved', message: 'Newest evidence' }], next_cursor: null }))
+    renderRoute('/incidents/incident-1')
+    expect(await screen.findByText('Newest evidence')).toBeInTheDocument()
+    expect(screen.getByText('Failure threshold confirmed')).toBeInTheDocument()
+  })
+
   it('reuses the same operation key after an ambiguous lost response', async () => {
     mockApi()
     vi.mocked(apiSource.addNote)

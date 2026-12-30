@@ -173,6 +173,60 @@ async def test_database_checks_and_verified_backup_detect_foreign_key_failures(
     await source.close()
 
 
+async def test_verified_backup_hashes_in_chunks_never_the_whole_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The live database is larger than the core's memory cap, so the backup must never
+    # read it whole. read_bytes is how it used to be hashed.
+    source = await aiosqlite.connect(tmp_path / "source.sqlite3")
+    await source.execute("CREATE TABLE sample(value TEXT)")
+    await source.executemany("INSERT INTO sample VALUES (?)", [("x" * 500,)] * 200)
+    await source.commit()
+
+    def whole_file_read(self: Path) -> bytes:
+        raise AssertionError(f"read {self.name} whole into memory")
+
+    monkeypatch.setattr(Path, "read_bytes", whole_file_read)
+    destination = tmp_path / "copy.sqlite3"
+    await verified_backup(source, destination)
+    await source.close()
+    monkeypatch.undo()
+    recorded = destination.with_suffix(".sqlite3.sha256").read_text(encoding="ascii")
+    assert recorded == f"{hashlib.sha256(destination.read_bytes()).hexdigest()}  copy.sqlite3\n"
+
+
+async def test_failed_hash_keeps_the_existing_same_day_backup_and_its_checksum(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = await aiosqlite.connect(tmp_path / "source.sqlite3")
+    await source.execute("CREATE TABLE sample(value TEXT)")
+    await source.commit()
+    destination = tmp_path / "copy.sqlite3"
+    checksum = destination.with_suffix(".sqlite3.sha256")
+    await verified_backup(source, destination)
+    before = (destination.read_bytes(), checksum.read_text(encoding="ascii"))
+
+    await source.execute("INSERT INTO sample VALUES ('changed since the morning backup')")
+    await source.commit()
+
+    def failing_sha256(*_args: object, **_kwargs: object) -> object:
+        raise MemoryError("simulated failure while hashing")
+
+    monkeypatch.setattr("signal_room.migrate.hashlib.sha256", failing_sha256)
+    with pytest.raises(MemoryError):
+        await verified_backup(source, destination)
+    monkeypatch.undo()
+    await source.close()
+
+    assert (destination.read_bytes(), checksum.read_text(encoding="ascii")) == before
+    assert checksum.read_text(encoding="ascii").split()[0] == hashlib.sha256(before[0]).hexdigest()
+    assert sorted(item.name for item in tmp_path.iterdir()) == [
+        "copy.sqlite3",
+        "copy.sqlite3.sha256",
+        "source.sqlite3",
+    ]
+
+
 class InterruptedSource:
     async def backup(self, target: aiosqlite.Connection) -> None:
         await target.execute("CREATE TABLE partial(value TEXT)")

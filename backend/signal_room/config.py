@@ -41,6 +41,14 @@ class AppSettings(BaseSettings):
     ingest_socket: Path = Path("run/ingest.sock")
     notifier_socket: Path = Path("run/notifier.sock")
     maintenance_socket: Path = Path("run/maintenance.sock")
+    # A backup is the one RPC that is legitimately slow, so it gets its own bound rather than the
+    # CoreClient default of 10 seconds. Measured on the live container on 2026-09-10: a 375 MB database copies in
+    # ~3s and the SHA256 over it takes ~9s, so the call took ~11.7s and the 10s default missed it by
+    # under two seconds -- the unit had failed every night for at least five days while writing a
+    # perfectly good, checksum-verified backup. The hashing cost scales with the database, so
+    # this is deliberately generous: the unit is a daily oneshot with TimeoutStartSec=infinity,
+    # so a wide bound costs nothing, and the failure it prevents is silent.
+    backup_timeout_seconds: float = 900
     public_origin: str = "http://127.0.0.1:8080"
     trusted_hosts: str = "127.0.0.1,localhost"
     log_level: str = "INFO"

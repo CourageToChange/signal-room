@@ -592,7 +592,11 @@ class HttpProvider:
             headers={"User-Agent": "Signal-Room/1.0 health-check"},
             transport=self.transport,
             trust_env=False,
-            limits=httpx.Limits(max_connections=self.policy.max_concurrency),
+            # Requests are pinned to an IP, so a kept-alive connection would be reused for a
+            # different hostname on the same edge and skip that hostname's certificate check.
+            limits=httpx.Limits(
+                max_connections=self.policy.max_concurrency, max_keepalive_connections=0
+            ),
         ) as client:
             return await asyncio.gather(
                 *(self._bounded_check(client, asset, check) for asset, check in targets)

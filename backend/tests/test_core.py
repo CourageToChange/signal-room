@@ -17,7 +17,7 @@ from signal_room.core import (
     CoreUnavailableError,
     InProcessCore,
 )
-from signal_room.db import Database
+from signal_room.db import Database, StorageFullError
 from signal_room.migrate import migrate_database
 from signal_room.models import (
     HealthState,
@@ -477,3 +477,89 @@ async def test_core_explicit_lifespan_opens_and_closes_database(
     async with service.lifespan():
         assert (await service.dispatch("query", "bootstrap", {}))["assets"]
     assert service.database.connection is None
+
+
+async def test_long_metric_ranges_fold_rollups_into_the_requested_resolution(
+    settings: AppSettings, database: Database
+) -> None:
+    now = datetime.now(UTC).replace(minute=0, second=0, microsecond=0)
+    # Hourly history for one asset polled every 5 seconds: 720 samples in a complete hour.
+    await database.conn.executemany(
+        """
+        INSERT INTO hourly_rollups(
+          asset_id, bucket_at, sample_count, healthy_count,
+          cpu_ratio_avg, memory_ratio_avg, disk_ratio_avg, latency_ms_avg
+        ) VALUES ('atlas-node', ?, 720, 720, 0.123456789, 0.523456789, 0.323456789, 20.123456789)
+        """,
+        [((now - timedelta(hours=hour)).isoformat(),) for hour in range(1, 24 * 165)],
+    )
+    await database.conn.commit()
+    query = InProcessCore(CoreService(settings, database), "query")
+
+    half_year = await query.call("metrics", {"asset_id": "atlas-node", "range": "180d"})
+    assert half_year["resolution"] == "1d"
+    assert len(half_year["buckets"]) <= 181
+    assert len(json.dumps(half_year)) < MAX_RPC_BYTES
+    assert half_year["buckets"][-3]["completeness"] == 1
+    assert 0.9 < half_year["completeness"] < 0.93  # 165 of 180 days retained
+
+    month = await query.call("metrics", {"asset_id": "atlas-node", "range": "30d"})
+    assert month["resolution"] == "1h"
+    assert month["completeness"] > 0.99
+    assert month["buckets"][5]["sample_count"] == 720
+
+
+async def test_rollup_averages_are_weighted_by_the_samples_behind_them(
+    settings: AppSettings, database: Database
+) -> None:
+    day = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=20)
+    await database.conn.executemany(
+        """
+        INSERT INTO hourly_rollups(
+          asset_id, bucket_at, sample_count, healthy_count, cpu_ratio_avg
+        ) VALUES ('atlas-node', ?, ?, ?, ?)
+        """,
+        [(day.isoformat(), 90, 90, 0.2), ((day + timedelta(hours=1)).isoformat(), 10, 10, 0.7)],
+    )
+    await database.conn.commit()
+    query = InProcessCore(CoreService(settings, database), "query")
+    metrics = await query.call("metrics", {"asset_id": "atlas-node", "range": "180d"})
+    assert len(metrics["buckets"]) == 1
+    assert metrics["buckets"][0]["sample_count"] == 100
+    assert metrics["buckets"][0]["cpu_ratio"] == pytest.approx(0.25)
+
+
+async def test_invalid_incident_cursor_is_a_client_error(
+    settings: AppSettings, database: Database
+) -> None:
+    query = InProcessCore(CoreService(settings, database), "query")
+    with pytest.raises(CoreRequestError) as error:
+        await query.call("incident_page", {"cursor": "not-a-cursor"})
+    assert error.value.code == "invalid_parameter"
+
+
+async def test_retention_keeps_running_after_one_failed_cleanup(
+    settings: AppSettings, database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = 0
+    repeated = asyncio.Event()
+    real_sleep = asyncio.sleep
+
+    async def cleanup(*_: Any) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise StorageFullError("SQLite storage is full")
+        repeated.set()
+
+    async def no_wait(_: float) -> None:
+        await real_sleep(0)
+
+    monkeypatch.setattr(database, "cleanup", cleanup)
+    monkeypatch.setattr("signal_room.core.asyncio.sleep", no_wait)
+    task = asyncio.create_task(CoreService(settings, database)._maintenance_loop())
+    try:
+        await asyncio.wait_for(repeated.wait(), timeout=2)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)

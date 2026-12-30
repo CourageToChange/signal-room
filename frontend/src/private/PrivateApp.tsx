@@ -11,9 +11,11 @@ import type {
   Bootstrap,
   DrillScenario,
   Incident,
+  IncidentEvent,
   IncidentSummary,
   MaintenanceWindow,
   MetricsResponse,
+  TimelinePage,
 } from '../types'
 import { OperationKeyStore } from './operationKeys'
 
@@ -59,7 +61,10 @@ function AppShell() {
   useEffect(() => {
     const invalidate = (topic: string) => {
       void queryClient.invalidateQueries({ queryKey: ['bootstrap'] })
-      if (topic === 'incident') void queryClient.invalidateQueries({ queryKey: ['incidents'] })
+      if (topic === 'incident') {
+        for (const key of ['incidents', 'incident', 'timeline']) void queryClient.invalidateQueries({ queryKey: [key] })
+      }
+      if (topic === 'incident' || topic === 'provider') void queryClient.invalidateQueries({ queryKey: ['asset'] })
       if (topic === 'provider') void queryClient.invalidateQueries({ queryKey: ['diagnostics'] })
       if (topic === 'maintenance') void queryClient.invalidateQueries({ queryKey: ['maintenance'] })
     }
@@ -87,7 +92,7 @@ function AppShell() {
       <StreamContext.Provider value={stream}>
         <div className="private-console">
           <header className="app-header">
-            <Link className="brand" to="/" aria-label="Signal Room overview"><span className="brand__mark" aria-hidden="true"><i /><i /><i /></span><span><strong>Signal Room</strong><small>Homelab operations</small></span></Link>
+            <Link className="brand" to="/"><span className="brand__mark" aria-hidden="true"><i /><i /><i /></span><span><strong>Signal Room</strong><small>Homelab operations</small></span></Link>
             <nav aria-label="Primary navigation">
               <NavLink to="/" end>Overview</NavLink><NavLink to="/topology">Topology</NavLink><NavLink to="/incidents">Incidents</NavLink><NavLink to="/history">History</NavLink><NavLink to="/maintenance">Maintenance</NavLink><NavLink to="/diagnostics">Diagnostics</NavLink>
             </nav>
@@ -184,6 +189,17 @@ function mutationMessage(error: unknown): string {
   return error instanceof Error ? error.message : 'The action could not be completed'
 }
 
+async function wholeTimeline(incidentId: string, signal: AbortSignal): Promise<IncidentEvent[]> {
+  const items: IncidentEvent[] = []
+  let cursor: number | null = 0
+  while (cursor !== null) {
+    const page: TimelinePage = await apiSource.timeline(incidentId, cursor, signal)
+    items.push(...page.items)
+    cursor = page.next_cursor === null ? null : Number(page.next_cursor)
+  }
+  return items
+}
+
 function IncidentDetailPage() {
   const { incidentId = '' } = useParams()
   const client = useQueryClient()
@@ -191,7 +207,7 @@ function IncidentDetailPage() {
   const [drafts, setDrafts] = useState<Record<string, string>>({})
   const [feedback, setFeedback] = useState('')
   const incidentQuery = useQuery({ queryKey: ['incident', incidentId], queryFn: ({ signal }) => apiSource.incident(incidentId, signal), enabled: Boolean(incidentId) })
-  const timeline = useQuery({ queryKey: ['timeline', incidentId], queryFn: ({ signal }) => apiSource.timeline(incidentId, 0, signal), enabled: Boolean(incidentId) })
+  const timeline = useQuery({ queryKey: ['timeline', incidentId], queryFn: ({ signal }) => wholeTimeline(incidentId, signal), enabled: Boolean(incidentId) })
   const settle = async (next: Incident, message: string) => {
     client.setQueryData(['incident', incidentId], next)
     setFeedback(message)
@@ -253,7 +269,7 @@ function IncidentDetailPage() {
   const incident = incidentQuery.data
   const busy = acknowledge.isPending || note.isPending || close.isPending
   const draft = drafts[incident.id] ?? ''
-  return <><div className="route-heading incident-heading"><div><p className="eyebrow">{incident.incident_type.replaceAll('_', ' ')}</p><h1>{incident.title}</h1><p>{incident.summary}</p></div><span className={`severity-badge severity-${incident.severity}`}>{incident.severity} · {incident.state}</span></div><div className="incident-layout"><section className="panel incident-evidence"><div className="panel__heading"><div><p className="eyebrow">Immutable evidence</p><h2>Timeline</h2></div><span className="panel__meta">v{incident.version}</span></div>{timeline.isPending ? <Loading /> : timeline.isError ? <ErrorState error={timeline.error} retry={() => void timeline.refetch()} /> : <ol className="timeline">{timeline.data.items.map((event) => <li key={event.event_uuid}><time dateTime={event.created_at}>{new Date(event.created_at).toLocaleString()}</time><span><strong>{event.kind}</strong>{event.message}</span></li>)}</ol>}</section><aside className="panel responder-panel"><div className="panel__heading"><div><p className="eyebrow">Responder controls</p><h2>Coordinate safely</h2></div></div><dl className="incident-meta"><div><dt>Affected</dt><dd>{incident.affected_asset_ids.length} assets</dd></div><div><dt>Opened</dt><dd>{formatRelative(incident.opened_at)}</dd></div><div><dt>Acknowledged</dt><dd>{incident.acknowledged_at ? formatRelative(incident.acknowledged_at) : 'No'}</dd></div></dl>{incident.previous_incident_id && <Link to={`/incidents/${incident.previous_incident_id}`}>View previous recurrence</Link>}<div className="affected-list">{incident.affected_asset_ids.map((id) => <Link key={id} to={`/assets/${id}`}>{id}</Link>)}</div>{incident.runbook && <details className="runbook"><summary>{incident.runbook.title}</summary><p>{incident.runbook.summary}</p><ol>{incident.runbook.checks.map((item) => <li key={item}>{item}</li>)}</ol></details>}{incident.state !== 'resolved' && incident.state !== 'closed' && !incident.acknowledged_at && <button className="button button--primary" type="button" disabled={busy} onClick={() => acknowledge.mutate(incident)}>{acknowledge.isPending ? 'Acknowledging…' : 'Acknowledge incident'}</button>}{incident.state !== 'resolved' && incident.state !== 'closed' && <form className="note-form" onSubmit={(event) => { event.preventDefault(); if (draft.trim()) note.mutate({ incident, body: draft.trim() }) }}><label htmlFor="incident-note">Private responder note</label><textarea id="incident-note" maxLength={2000} value={draft} onChange={(event) => setDrafts((current) => ({ ...current, [incident.id]: event.target.value }))} /><button className="button" type="submit" disabled={busy || !draft.trim()}>{note.isPending ? 'Adding note…' : 'Add note'}</button></form>}{incident.state === 'resolved' && <button className="button" type="button" disabled={busy} onClick={() => { if (window.confirm('Close this resolved incident? Its evidence remains retained.')) close.mutate(incident) }}>{close.isPending ? 'Closing…' : 'Close resolved incident'}</button>}<p className="mutation-feedback" aria-live="polite">{feedback}</p></aside></div></>
+  return <><div className="route-heading incident-heading"><div><p className="eyebrow">{incident.incident_type.replaceAll('_', ' ')}</p><h1>{incident.title}</h1><p>{incident.summary}</p></div><span className={`severity-badge severity-${incident.severity}`}>{incident.severity} · {incident.state}</span></div><div className="incident-layout"><section className="panel incident-evidence"><div className="panel__heading"><div><p className="eyebrow">Immutable evidence</p><h2>Timeline</h2></div><span className="panel__meta">v{incident.version}</span></div>{timeline.isPending ? <Loading /> : timeline.isError ? <ErrorState error={timeline.error} retry={() => void timeline.refetch()} /> : <ol className="timeline">{timeline.data.map((event) => <li key={event.event_uuid}><time dateTime={event.created_at}>{new Date(event.created_at).toLocaleString()}</time><span><strong>{event.kind}</strong>{event.message}</span></li>)}</ol>}</section><aside className="panel responder-panel"><div className="panel__heading"><div><p className="eyebrow">Responder controls</p><h2>Coordinate safely</h2></div></div><dl className="incident-meta"><div><dt>Affected</dt><dd>{incident.affected_asset_ids.length} {incident.affected_asset_ids.length === 1 ? 'asset' : 'assets'}</dd></div><div><dt>Opened</dt><dd>{formatRelative(incident.opened_at)}</dd></div><div><dt>Acknowledged</dt><dd>{incident.acknowledged_at ? formatRelative(incident.acknowledged_at) : 'No'}</dd></div></dl>{incident.previous_incident_id && <Link to={`/incidents/${incident.previous_incident_id}`}>View previous recurrence</Link>}<div className="affected-list">{incident.affected_asset_ids.map((id) => <Link key={id} to={`/assets/${id}`}>{id}</Link>)}</div>{incident.runbook && <details className="runbook"><summary>{incident.runbook.title}</summary><p>{incident.runbook.summary}</p><ol>{incident.runbook.checks.map((item) => <li key={item}>{item}</li>)}</ol></details>}{incident.state !== 'resolved' && incident.state !== 'closed' && !incident.acknowledged_at && <button className="button button--primary" type="button" disabled={busy} onClick={() => acknowledge.mutate(incident)}>{acknowledge.isPending ? 'Acknowledging…' : 'Acknowledge incident'}</button>}{incident.state !== 'resolved' && incident.state !== 'closed' && <form className="note-form" onSubmit={(event) => { event.preventDefault(); if (draft.trim()) note.mutate({ incident, body: draft.trim() }) }}><label htmlFor="incident-note">Private responder note</label><textarea id="incident-note" maxLength={2000} value={draft} onChange={(event) => setDrafts((current) => ({ ...current, [incident.id]: event.target.value }))} /><button className="button" type="submit" disabled={busy || !draft.trim()}>{note.isPending ? 'Adding note…' : 'Add note'}</button></form>}{incident.notes.length > 0 && <div className="notes"><h3>Responder notes</h3>{incident.notes.map((item) => <p key={item.id}>{item.body}</p>)}</div>}{incident.state === 'resolved' && <button className="button" type="button" disabled={busy} onClick={() => { if (window.confirm('Close this resolved incident? Its evidence remains retained.')) close.mutate(incident) }}>{close.isPending ? 'Closing…' : 'Close resolved incident'}</button>}<p className="mutation-feedback" aria-live="polite">{feedback}</p></aside></div></>
 }
 
 function localInput(date: Date): string {

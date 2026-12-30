@@ -75,3 +75,16 @@ test('reduced motion preference keeps the drill usable', async ({ page }) => {
   await page.getByRole('button', { name: /Start incident drill/i }).click()
   await expect(page.getByText(/Simulation · no live systems/i)).toBeVisible()
 })
+
+test('the whole graph stays in view while the assessment is open', async ({ page }) => {
+  await page.goto('/')
+  await page.getByRole('button', { name: /Start incident drill/i }).click()
+  await page.getByRole('button', { name: /Skip to incident/i }).click()
+  await expect(page.getByRole('dialog')).toBeVisible()
+  test.skip((page.viewportSize()?.width ?? 0) <= 760, 'narrow viewports use the list')
+  await expect.poll(() => page.evaluate(() => {
+    const frame = document.querySelector('.topology__flow')!.getBoundingClientRect()
+    return [...document.querySelectorAll('.react-flow__node')]
+      .filter((node) => node.getBoundingClientRect().right > frame.right).length
+  })).toBe(0)
+})
