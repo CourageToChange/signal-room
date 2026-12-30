@@ -98,7 +98,7 @@ def _decode_cursor(cursor: str) -> tuple[str, str]:
 
 # A full `PRAGMA quick_check` reads every page. At 375 MB under the core's 200 MB memory cap
 # the file cannot stay cached, so each check re-reads it from disk: 5 to 6.5 seconds, measured
-# on the live container 2026-10-01, which is longer than the installer's 5-second readiness probe. Readiness
+# live on 2026-10-01, which is longer than the installer's 5-second readiness probe. Readiness
 # therefore reuses a recent result. Startup and migrations still run their own full checks.
 QUICK_CHECK_MAX_AGE_SECONDS = 600
 

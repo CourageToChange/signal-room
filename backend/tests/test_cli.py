@@ -87,7 +87,7 @@ async def test_async_role_helpers_use_scoped_clients_and_modes(
         settings.maintenance_socket,
     ]
     # The backup is the one RPC that is legitimately slow: core copies the database and SHA256s it.
-    # On the live container that took ~11.7s against the 10s default, so the unit failed every night for at least
+    # Live, that took ~11.7s against the 10s default, so the unit failed every night for at least
     # five days while writing a perfectly good, checksum-verified backup. The readiness
     # sensitive roles keep the default deliberately.
     assert timeouts == [None, None, None, None, settings.backup_timeout_seconds]
