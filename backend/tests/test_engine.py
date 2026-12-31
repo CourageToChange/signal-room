@@ -315,3 +315,50 @@ async def test_unhealthy_signals_interrupt_recovery(
         event.message == "An unhealthy observation interrupted recovery"
         for event in interrupted.events
     )
+
+
+def _two_check_topology(topology: TopologyConfig) -> TopologyConfig:
+    raw = topology.model_dump(mode="json")
+    raw["probes"]["allowed_hosts"] = ["gallery.example.invalid"]
+    for asset in raw["assets"]:
+        if asset["id"] == "gallery-service":
+            asset["checks"] = [
+                {"id": "web", "type": "https", "url": "https://gallery.example.invalid/"},
+                {"id": "cert", "type": "tls", "url": "https://gallery.example.invalid/"},
+            ]
+    return TopologyConfig.model_validate(raw)
+
+
+async def test_a_healthy_check_does_not_confirm_another_checks_failure(
+    database: Database, topology: TopologyConfig
+) -> None:
+    changed = _two_check_topology(topology)
+    await database.sync_assets(changed.assets)
+    engine = IncidentEngine(database, changed.assets, changed.thresholds)
+    start = datetime(2026, 7, 15, 12, 0, tzinfo=UTC)
+
+    async def check(second: int, check_id: str, health: HealthState) -> None:
+        provider = ProviderKind.HTTPS if check_id == "web" else ProviderKind.TLS
+        await engine.process(
+            Observation(
+                asset_id="gallery-service",
+                check_id=check_id,
+                provider=provider,
+                observed_at=start + timedelta(seconds=second),
+                health=health,
+                condition=None if health == HealthState.HEALTHY else IncidentType.HTTP_FAILED,
+                message=f"{check_id} {health}",
+                details={"source": provider.value},
+            )
+        )
+
+    # One failed web check, then two passing certificate checks: nothing is confirmed.
+    await check(0, "web", HealthState.DOWN)
+    await check(1, "cert", HealthState.HEALTHY)
+    await check(2, "cert", HealthState.HEALTHY)
+    assert await database.list_incidents() == []
+
+    await check(30, "web", HealthState.DOWN)
+    await check(60, "web", HealthState.DOWN)
+    incidents = await database.list_incidents()
+    assert [item.incident_type for item in incidents] == [IncidentType.HTTP_FAILED]

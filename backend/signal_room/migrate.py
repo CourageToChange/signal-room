@@ -97,14 +97,34 @@ async def verified_backup(
         partial.unlink(missing_ok=True)
         raise
     _fsync_file(partial)
-    partial.replace(destination)
-    _fsync_directory(destination.parent)
-    digest = hashlib.sha256(destination.read_bytes()).hexdigest()
     checksum = destination.with_suffix(destination.suffix + ".sha256")
-    checksum.write_text(f"{digest}  {destination.name}\n", encoding="ascii", newline="\n")
-    _fsync_file(checksum)
+    checksum_partial = checksum.with_name(checksum.name + ".partial")
+    try:
+        # Hashed in chunks: the live database is larger than the core's memory cap, so
+        # reading it whole relied on the kernel throttling the core instead of on room.
+        digest = _sha256_file(partial)
+        checksum_partial.write_text(
+            f"{digest}  {destination.name}\n", encoding="ascii", newline="\n"
+        )
+        _fsync_file(checksum_partial)
+    except BaseException:
+        partial.unlink(missing_ok=True)
+        checksum_partial.unlink(missing_ok=True)
+        raise
+    # Publish the backup and its checksum only once both exist, so a failure can never
+    # replace a same-day backup and leave the old checksum describing the new file.
+    partial.replace(destination)
+    checksum_partial.replace(checksum)
     _fsync_directory(destination.parent)
     return destination
+
+
+def _sha256_file(path: Path, chunk_size: int = 1024 * 1024) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(chunk_size), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 async def applied_schema_version(path: Path) -> int:

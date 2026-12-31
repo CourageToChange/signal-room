@@ -450,3 +450,28 @@ async def test_sse_route_replays_and_enforces_connection_limit(settings: AppSett
     assert isinstance(first, StreamingResponse)
     assert isinstance(second, JSONResponse)
     assert second.status_code == 429
+
+
+async def test_new_stream_starts_at_the_present_instead_of_the_oldest_events(
+    settings: AppSettings,
+) -> None:
+    core = FixtureCore()
+    core.events = [_stream_event(1), _stream_event(2)]
+    app = create_app(settings, core=core)
+    app.state.broadcaster.cursor = 2
+    endpoint = next(route.endpoint for route in app.routes if route.path == "/api/v1/stream")
+    request = _request(_disconnect)
+    request.scope["headers"] = []
+    response = await endpoint(request)
+    assert [chunk async for chunk in response.body_iterator] == []
+
+
+def test_reloading_an_asset_page_serves_the_console(settings: AppSettings) -> None:
+    with TestClient(create_app(settings, core=FixtureCore())) as client:
+        page = client.get("/assets/atlas-node")
+        assert page.status_code == 200
+        assert "Signal Room test shell" in page.text
+        assert page.headers["Cache-Control"] == "no-cache"
+        assert client.get("/assets/app-12345678.js").text == "export {};"
+        # A script from an older build must stay a 404, never the page cached as a script.
+        assert client.get("/assets/gone-12345678.js").status_code == 404

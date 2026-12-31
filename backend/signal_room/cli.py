@@ -59,9 +59,9 @@ async def _notify(settings: AppSettings, once: bool) -> None:
 
 
 async def _backup(settings: AppSettings, destination: Path) -> None:
-    result = await CoreClient(settings.maintenance_socket).call(
-        "backup", {"destination": str(destination.resolve())}
-    )
+    result = await CoreClient(
+        settings.maintenance_socket, timeout_seconds=settings.backup_timeout_seconds
+    ).call("backup", {"destination": str(destination.resolve())})
     print(result["path"])
 
 

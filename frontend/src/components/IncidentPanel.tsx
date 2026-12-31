@@ -71,7 +71,7 @@ export function IncidentPanel({
             <div className="incident-detail">
               <p className="incident-detail__summary">{selected.summary}</p>
               <div className="incident-detail__meta">
-                <span>{selected.affected_asset_ids.length} affected assets</span>
+                <span>{selected.affected_asset_ids.length} affected {selected.affected_asset_ids.length === 1 ? 'asset' : 'assets'}</span>
                 <span>{selected.acknowledged_at ? 'Acknowledged' : 'Awaiting acknowledgement'}</span>
               </div>
               {canMutate && !selected.acknowledged_at && selected.state !== 'resolved' && onAcknowledge && (

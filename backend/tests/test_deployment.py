@@ -2,6 +2,7 @@ import hashlib
 import http.client
 import json
 import os
+import re
 import runpy
 import sqlite3
 import stat
@@ -301,6 +302,24 @@ def test_virtual_environment_entrypoints_are_relocated_before_activation(
     assert "*.service text eol=lf\n" in attributes
 
 
+def test_runtime_virtual_environment_ships_without_pip() -> None:
+    installer = (ROOT / "deploy" / "install-release.sh").read_text(encoding="utf-8")
+    application_install = '--no-index --no-deps "${application_wheels[0]}"'
+    removal = '"$STAGE/.venv/bin/python" -m pip uninstall'
+
+    assert installer.index(application_install) < installer.index(removal)
+    assert installer.index(removal) < installer.index(
+        '"$STAGE/.venv/bin/signal-room" validate-config'
+    )
+    assert installer.count(" -m pip ") == 3
+
+    workflow = (ROOT / ".github" / "workflows" / "verify.yml").read_text(encoding="utf-8")
+    offline_removal = "signal-room-offline/bin/python -m pip uninstall"
+    assert workflow.index(offline_removal) < workflow.index(
+        "signal-room-offline/bin/signal-room --help"
+    )
+
+
 def test_release_identity_is_bound_to_directory_sbom_and_exact_wheel(
     tmp_path: Path,
 ) -> None:
@@ -559,10 +578,28 @@ def test_core_startup_waits_for_a_real_unix_socket(
     start = core_unit.index("ExecStart=")
     ready = core_unit.index("ExecStartPost=")
     assert start < ready
-    assert "wait-for-core.py --timeout 10 /run/signal-room/query.sock" in core_unit
-    assert all(
-        socket in core_unit
-        for socket in ("query.sock", "ingest.sock", "notifier.sock", "maintenance.sock")
+    # The invariant is that the probe runs with a timeout and gets all four sockets, NOT
+    # that the timeout is any particular number. This assertion used to pin the literal
+    # "--timeout 10", which made a deliberate fix look like a regression: a later fix raised it to
+    # 60 because 10s is missed when nine guests boot at once, the probe's non-zero exit
+    # fails the whole unit start, and collector/notifier/web are then skipped for good.
+    # A floor is the honest guard. Pinning the value would have to be edited every time
+    # the value legitimately changes, which is how a guard stops meaning anything.
+    probe = re.search(r"wait-for-core\.py --timeout (\d+(?:\.\d+)?) ([^\n]*)", core_unit)
+    assert probe is not None, "core unit must run wait-for-core.py with an explicit timeout"
+    assert float(probe.group(1)) >= 30, (
+        f"readiness probe timeout is {probe.group(1)}s; under 30s is not survivable on a "
+        "contended boot, which is exactly the fault this guards"
     )
+    assert all(
+        f"/run/signal-room/{socket}" in probe.group(2)
+        for socket in ("query.sock", "ingest.sock", "notifier.sock", "maintenance.sock")
+    ), "all four transport sockets must be passed to the readiness probe"
+    # The other half: core must pull its dependants up on every start, or a restart
+    # after a failed probe leaves them down while the public URL still looks healthy.
+    wants = re.search(r"^Wants=(.*)$", core_unit, re.M)
+    assert wants is not None, "core unit must Wants= its dependants"
+    for dependant in ("signal-room-collector", "signal-room-notifier", "signal-room-web"):
+        assert dependant in wants.group(1), f"core must pull up {dependant} on start"
     workflow = (ROOT / ".github" / "workflows" / "verify.yml").read_text(encoding="utf-8")
     assert "ln -s /bin/true /opt/signal-room/current/.venv/bin/python" in workflow

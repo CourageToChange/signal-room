@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import shutil
 from collections import defaultdict
@@ -37,6 +38,8 @@ from .models import (
     TimelinePage,
     utc_now,
 )
+
+LOGGER = logging.getLogger("signal_room.core")
 
 CoreRole = Literal["query", "ingest", "notifier", "maintenance"]
 MAX_RPC_BYTES = 1_048_576
@@ -238,13 +241,19 @@ class CoreService:
         os.chmod(path, 0o660)  # nosec B103
 
     async def _maintenance_loop(self) -> None:
+        # Warm the readiness check once, in the background, so the first probe after a
+        # start or a deploy does not pay for a cold scan of the whole database.
+        await self.database.readiness()
         while True:
-            await self.database.cleanup(
-                self.settings.retention_sample_days,
-                self.settings.retention_incident_days,
-                utc_now(),
-                self.settings.retention_rollup_days,
-            )
+            try:
+                await self.database.cleanup(
+                    self.settings.retention_sample_days,
+                    self.settings.retention_incident_days,
+                    utc_now(),
+                    self.settings.retention_rollup_days,
+                )
+            except Exception:  # noqa: BLE001 -- one failed pass must not end retention for good
+                LOGGER.exception("retention cleanup failed; retrying in an hour")
             await asyncio.sleep(3600)
 
     async def _handle(
@@ -431,52 +440,58 @@ class CoreService:
         now = utc_now()
         since = now - ranges[range_name]
         samples = await self.database.list_samples(asset_id, since, limit=100_000)
-        grouped: dict[datetime, list[Observation]] = defaultdict(list)
+        # Each entry carries the number of samples it stands for: one, or a whole rollup.
+        grouped: dict[datetime, list[tuple[Observation, int]]] = defaultdict(list)
         interval = seconds[resolution]
-        for sample in samples:
+
+        def bucket_start(at: datetime) -> datetime:
             if interval == 0:
-                bucket_at = sample.observed_at
-            else:
-                timestamp = int(sample.observed_at.timestamp())
-                bucket_at = datetime.fromtimestamp(timestamp - timestamp % interval, tz=UTC)
-            grouped[bucket_at].append(sample)
+                return at
+            timestamp = int(at.timestamp())
+            return datetime.fromtimestamp(timestamp - timestamp % interval, tz=UTC)
+
+        for sample in samples:
+            grouped[bucket_start(sample.observed_at)].append((sample, 1))
         if range_name in {"30d", "180d"}:
             for row in await self.database.list_hourly_rollups(asset_id, since):
-                bucket_at = datetime.fromisoformat(row["bucket_at"])
-                grouped.setdefault(bucket_at, []).append(
-                    Observation(
-                        asset_id=asset_id,
-                        observed_at=bucket_at,
-                        health=(
-                            HealthState.HEALTHY
-                            if row["healthy_count"] == row["sample_count"]
-                            else HealthState.DEGRADED
-                        ),
-                        message="Hourly rollup",
-                        cpu_ratio=row["cpu_ratio_avg"],
-                        memory_ratio=row["memory_ratio_avg"],
-                        disk_ratio=row["disk_ratio_avg"],
-                        latency_ms=row["latency_ms_avg"],
-                    )
+                rollup_at = datetime.fromisoformat(row["bucket_at"])
+                rollup = Observation(
+                    asset_id=asset_id,
+                    observed_at=rollup_at,
+                    health=(
+                        HealthState.HEALTHY
+                        if row["healthy_count"] == row["sample_count"]
+                        else HealthState.DEGRADED
+                    ),
+                    message="Hourly rollup",
+                    cpu_ratio=row["cpu_ratio_avg"],
+                    memory_ratio=row["memory_ratio_avg"],
+                    disk_ratio=row["disk_ratio_avg"],
+                    latency_ms=row["latency_ms_avg"],
                 )
-        check_count = len((await self.database.get_asset(asset_id)).check_ids)  # type: ignore[union-attr]
-        poll_seconds = min(
+                grouped[bucket_start(rollup_at)].append((rollup, int(row["sample_count"])))
+        poll_intervals = [
             self._provider_interval(check.provider)
             for asset in self.topology.assets
             if asset.id == asset_id
             for check in asset.checks
-        )
-        bucket_seconds = interval or poll_seconds
-        expected_per_bucket = max(1, round(bucket_seconds / poll_seconds) * check_count)
+        ]
+        bucket_seconds = interval or min(poll_intervals)
 
-        def average(values: list[float | None]) -> float | None:
-            present = [value for value in values if value is not None]
-            return sum(present) / len(present) if present else None
+        def expected_samples(period_seconds: float) -> int:
+            return max(1, round(sum(period_seconds / poll for poll in poll_intervals)))
+
+        expected_per_bucket = expected_samples(bucket_seconds)
+
+        def average(values: list[tuple[float | None, int]]) -> float | None:
+            present = [(value, weight) for value, weight in values if value is not None]
+            total = sum(weight for _, weight in present)
+            return sum(value * weight for value, weight in present) / total if total else None
 
         buckets: list[MetricBucket] = []
         for started_at, values in sorted(grouped.items()):
             worst = max(
-                values,
+                (item for item, _ in values),
                 key=lambda item: {
                     HealthState.HEALTHY: 0,
                     HealthState.DEGRADED: 1,
@@ -484,30 +499,30 @@ class CoreService:
                     HealthState.DOWN: 3,
                 }[item.health],
             )
+            sample_count = sum(weight for _, weight in values)
             buckets.append(
                 MetricBucket(
                     started_at=started_at,
                     ended_at=started_at + timedelta(seconds=bucket_seconds),
-                    sample_count=len(values),
+                    sample_count=sample_count,
                     expected_samples=expected_per_bucket,
-                    completeness=min(1, len(values) / expected_per_bucket),
+                    completeness=min(1, sample_count / expected_per_bucket),
                     health=worst.health,
-                    cpu_ratio=average([item.cpu_ratio for item in values]),
-                    memory_ratio=average([item.memory_ratio for item in values]),
-                    disk_ratio=average([item.disk_ratio for item in values]),
-                    latency_ms=average([item.latency_ms for item in values]),
+                    cpu_ratio=average([(item.cpu_ratio, weight) for item, weight in values]),
+                    memory_ratio=average([(item.memory_ratio, weight) for item, weight in values]),
+                    disk_ratio=average([(item.disk_ratio, weight) for item, weight in values]),
+                    latency_ms=average([(item.latency_ms, weight) for item, weight in values]),
                 )
             )
-        expected_total = max(
-            1, int(ranges[range_name].total_seconds() / poll_seconds) * check_count
-        )
+        retained = sum(bucket.sample_count for bucket in buckets)
+        expected_total = expected_samples(ranges[range_name].total_seconds())
         thresholds = self.topology.thresholds
         return MetricsResponse(
             asset_id=asset_id,
             range=cast(Any, range_name),
             resolution=cast(Any, resolution),
             generated_at=now,
-            completeness=min(1, len(samples) / expected_total),
+            completeness=min(1, retained / expected_total),
             thresholds=MetricThresholds(
                 cpu_warning_ratio=thresholds.cpu_warning_ratio,
                 memory_warning_ratio=thresholds.memory_warning_ratio,
@@ -521,11 +536,13 @@ class CoreService:
     async def _rpc_incident_page(self, params: dict[str, Any]) -> IncidentPage:
         states = params.get("states")
         parsed_states = {IncidentState(item) for item in states} if states else None
-        return await self.database.list_incident_page(
-            states=parsed_states,
-            cursor=params.get("cursor"),
-            limit=min(100, max(1, int(params.get("limit", 50)))),
-        )
+        limit = min(100, max(1, int(params.get("limit", 50))))
+        try:
+            return await self.database.list_incident_page(
+                states=parsed_states, cursor=params.get("cursor"), limit=limit
+            )
+        except ValueError as error:
+            raise CoreRequestError("invalid_parameter", "invalid incident cursor") from error
 
     async def _rpc_incident(self, params: dict[str, Any]) -> IncidentView:
         value = await self.database.get_incident(str(params["incident_id"]))

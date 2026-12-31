@@ -166,6 +166,9 @@ class IncidentEngine:
         if state.health == HealthState.HEALTHY:
             await self._handle_recovery(observation, state.consecutive_successes)
             return
+        if observation.health == HealthState.HEALTHY:
+            # Another check on this asset is the unhealthy one; its own batch reports it.
+            return
         if state.consecutive_failures < self.thresholds.failure_observations:
             return
         if (

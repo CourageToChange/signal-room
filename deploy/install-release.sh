@@ -345,6 +345,8 @@ mapfile -t application_wheels < <(printf '%s\n' "$STAGE"/wheels/signal_room-*.wh
 }
 "$STAGE/.venv/bin/python" -m pip install \
   --disable-pip-version-check --no-index --no-deps "${application_wheels[0]}"
+# Every release builds its own venv, so nothing installs into this one again.
+"$STAGE/.venv/bin/python" -m pip uninstall --disable-pip-version-check --yes pip
 
 COMMON_ENV=(
   env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin

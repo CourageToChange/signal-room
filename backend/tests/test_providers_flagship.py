@@ -5,16 +5,22 @@ import json
 import socket
 import ssl
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from typing import Any
 
 import certifi
 import httpx
 import pytest
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import NameOID
 from signal_room.models import (
     AssetDefinition,
     AssetKind,
     CheckDefinition,
     CheckKind,
+    HealthState,
     ProbePolicy,
     ProviderKind,
     ThresholdConfig,
@@ -587,3 +593,77 @@ def test_asset_provider_filter_accepts_enum_and_string() -> None:
     http = asset("http-filter", https_check("http-filter-check"))
     assert assets_for_provider([fixture, http], {ProviderKind.FIXTURE}) == [fixture]
     assert assets_for_provider([fixture, http], {"https"}) == [http]
+
+
+async def test_each_https_check_verifies_its_own_certificate(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two hosts behind one address (a CDN edge) must not share one TLS session."""
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "first.example.test")])
+    now = datetime.now(UTC)
+    certificate = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(1)
+        .not_valid_before(now - timedelta(days=1))
+        .not_valid_after(now + timedelta(days=1))
+        .add_extension(
+            x509.SubjectAlternativeName([x509.DNSName("first.example.test")]), critical=False
+        )
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .sign(key, hashes.SHA256())
+    )
+    pem = tmp_path / "server.pem"
+    pem.write_bytes(
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+        + certificate.public_bytes(serialization.Encoding.PEM)
+    )
+    server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_context.load_cert_chain(pem)
+
+    async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            while await reader.readuntil(b"\r\n\r\n"):
+                writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                await writer.drain()
+        except (asyncio.IncompleteReadError, OSError):
+            pass
+        finally:
+            writer.close()
+
+    async def loopback(_: str, __: int) -> set[str]:
+        return {"127.0.0.1"}
+
+    trusted = ssl.create_default_context(
+        cadata=certificate.public_bytes(serialization.Encoding.PEM).decode()
+    )
+    monkeypatch.setattr(
+        "signal_room.providers.httpx.AsyncClient", partial(httpx.AsyncClient, verify=trusted)
+    )
+    server = await asyncio.start_server(serve, "127.0.0.1", 0, ssl=server_context)
+    port = server.sockets[0].getsockname()[1]
+    provider = HttpProvider(
+        ProbePolicy(allowed_hosts=["first.example.test", "second.example.test"], max_concurrency=1),
+        resolver=loopback,
+    )
+    try:
+        results = await provider.collect(
+            [
+                asset(
+                    host,
+                    https_check("web", url=f"https://{host}.example.test:{port}/", ports=[port]),
+                )
+                for host in ("first", "second")
+            ]
+        )
+    finally:
+        server.close()
+    assert [item.health for item in results] == [HealthState.HEALTHY, HealthState.DOWN]

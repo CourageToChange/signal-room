@@ -3,6 +3,18 @@ Description=Signal Room trusted database and incident core
 After=signal-room-migrate.service
 Requires=signal-room-migrate.service
 PartOf=signal-room.target
+# Pull the dependants up on EVERY core start, including a Restart=on-failure
+# restart. signal-room.target Wants= all five, but that fires once at boot. When
+# core's readiness probe failed under boot contention, collector/notifier/web were
+# skipped with "Dependency failed", core then restarted and succeeded, and nothing
+# re-triggered the three. Reproduced on demand 2026-09-16: stopping core stops all
+# three (Requires= propagates a stop), and starting core alone brought back only core.
+# Restart=on-failure could never have fixed this: they were stopped CLEANLY, not failed.
+# Wants= rather than Upholds= deliberately. Upholds= would also re-start a dependant
+# that is deliberately stopped and can bypass start rate limiting, so a genuinely
+# broken dependant would hot-loop. Wants= is a start-time pull-up only, which is
+# exactly the missing edge and adds no new failure mode.
+Wants=signal-room-collector.service signal-room-notifier.service signal-room-web.service
 
 [Service]
 Type=simple
@@ -14,7 +26,16 @@ EnvironmentFile=/etc/signal-room/core.env
 EnvironmentFile=/opt/signal-room/current/RELEASE_ENV
 Environment=SIGNAL_ROOM_RUNTIME_ROLE=core
 ExecStart=/opt/signal-room/current/.venv/bin/signal-room core
-ExecStartPost=/opt/signal-room/current/.venv/bin/python /opt/signal-room/current/deploy/wait-for-core.py --timeout 10 /run/signal-room/query.sock /run/signal-room/ingest.sock /run/signal-room/notifier.sock /run/signal-room/maintenance.sock
+ExecStartPost=/opt/signal-room/current/.venv/bin/python /opt/signal-room/current/deploy/wait-for-core.py --timeout 60 /run/signal-room/query.sock /run/signal-room/ingest.sock /run/signal-room/notifier.sock /run/signal-room/maintenance.sock
+# Fixed: this probe was --timeout 10. On a host reboot all nine guests
+# start at once, core needs longer than 10s to open all four sockets, the probe exits
+# non-zero, and that FAILS THE WHOLE UNIT START. 60s costs nothing on a normal boot
+# because wait_for_sockets() returns the moment the last socket appears; only the
+# contended case ever spends the extra time.
+# TimeoutStartSec is set explicitly so the probe can use its full window: the systemd
+# default start timeout is 90s and applies to ExecStart plus ExecStartPost together,
+# so a 60s probe under a 90s ceiling would leave only 30s for core itself.
+TimeoutStartSec=180
 Restart=on-failure
 RestartSec=3s
 RuntimeDirectory=signal-room
